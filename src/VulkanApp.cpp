@@ -11,20 +11,9 @@
 namespace {
 constexpr uint32_t WIDTH = 800;
 constexpr uint32_t HEIGHT = 600;
-
-struct Vertex {
-    float x;
-    float y;
-    float r;
-    float g;
-    float b;
-};
-
-const std::vector<Vertex> vertices = {
-    {0.0f, -0.5f, 1.0f, 0.0f, 0.0f},
-    {0.5f, 0.5f, 0.0f, 1.0f, 0.0f},
-    {-0.5f, 0.5f, 0.0f, 0.0f, 1.0f},
-};
+constexpr float MIN_PREVIEW_ZOOM = 0.1f;
+constexpr float MAX_PREVIEW_ZOOM = 8.0f;
+constexpr float PREVIEW_ZOOM_STEP = 1.15f;
 }
 
 VulkanApp::VulkanApp(const std::filesystem::path& executablePath)
@@ -67,9 +56,9 @@ bool VulkanApp::initWindow() {
 
     glfwInitialized_ = true;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
-    window_ = glfwCreateWindow(WIDTH, HEIGHT, "vulkan tutorial", nullptr, nullptr);
+    window_ = glfwCreateWindow(WIDTH, HEIGHT, "Vulkan Previewer", nullptr, nullptr);
     if (window_ == nullptr) {
         std::cerr << "Failed to create GLFW window" << std::endl;
         return false;
@@ -77,21 +66,31 @@ bool VulkanApp::initWindow() {
 
     glfwSetWindowUserPointer(window_, this);
     glfwSetWindowCloseCallback(window_, &VulkanApp::handleWindowClose);
+    glfwSetFramebufferSizeCallback(window_, &VulkanApp::handleFramebufferResize);
+    glfwSetScrollCallback(window_, &VulkanApp::handleScroll);
+    glfwSetMouseButtonCallback(window_, &VulkanApp::handleMouseButton);
+    glfwSetCursorPosCallback(window_, &VulkanApp::handleCursorPosition);
+    glfwSetKeyCallback(window_, &VulkanApp::handleKey);
     return true;
 }
 
 bool VulkanApp::initVulkan() {
-    return createInstance()
-        && createSurface()
-        && pickPhysicalDevice()
-        && createLogicalDevice()
-        && createSwapchain()
-        && createImageViews()
-        && createRenderPass()
-        && createDescriptorSetLayout()
-        && createCommandPool()
-        && createTextureResources()
-        && createGraphicsPipeline()
+    if (!createInstance()
+        || !createSurface()
+        || !pickPhysicalDevice()
+        || !createLogicalDevice()
+        || !createSwapchain()
+        || !createImageViews()
+        || !createRenderPass()
+        || !createDescriptorSetLayout()
+        || !createCommandPool()
+        || !createTextureResources()) {
+        return false;
+    }
+
+    resetPreviewState();
+
+    return createGraphicsPipeline()
         && createFramebuffers()
         && createDescriptorPool()
         && createDescriptorSet()
@@ -238,8 +237,11 @@ bool VulkanApp::createSwapchain() {
 
     swapExtent_ = caps.currentExtent;
     if (swapExtent_.width == UINT32_MAX) {
-        swapExtent_.width = std::clamp(WIDTH, caps.minImageExtent.width, caps.maxImageExtent.width);
-        swapExtent_.height = std::clamp(HEIGHT, caps.minImageExtent.height, caps.maxImageExtent.height);
+        int framebufferWidth = 0;
+        int framebufferHeight = 0;
+        glfwGetFramebufferSize(window_, &framebufferWidth, &framebufferHeight);
+        swapExtent_.width = std::clamp(static_cast<uint32_t>(framebufferWidth), caps.minImageExtent.width, caps.maxImageExtent.width);
+        swapExtent_.height = std::clamp(static_cast<uint32_t>(framebufferHeight), caps.minImageExtent.height, caps.maxImageExtent.height);
     }
 
     VkSwapchainCreateInfoKHR swapchainInfo{};
@@ -614,6 +616,9 @@ bool VulkanApp::createTextureResources() {
         return false;
     }
 
+    textureWidth_ = imageData.width;
+    textureHeight_ = imageData.height;
+
     const VkDeviceSize imageSize = static_cast<VkDeviceSize>(imageData.pixels.size());
     VkBuffer stagingBuffer = VK_NULL_HANDLE;
     VkDeviceMemory stagingBufferMemory = VK_NULL_HANDLE;
@@ -629,6 +634,8 @@ bool VulkanApp::createTextureResources() {
     void* mappedData = nullptr;
     if (vkMapMemory(logicalGPU_, stagingBufferMemory, 0, imageSize, 0, &mappedData) != VK_SUCCESS) {
         std::cerr << "Failed to map staging buffer memory" << std::endl;
+        vkDestroyBuffer(logicalGPU_, stagingBuffer, nullptr);
+        vkFreeMemory(logicalGPU_, stagingBufferMemory, nullptr);
         return false;
     }
 
@@ -847,6 +854,13 @@ bool VulkanApp::createGraphicsPipeline() {
     pipelineLayoutInfo.setLayoutCount = 1;
     pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout_;
 
+    VkPushConstantRange pushConstantRange{};
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pushConstantRange.offset = 0;
+    pushConstantRange.size = sizeof(float) * 4;
+    pipelineLayoutInfo.pushConstantRangeCount = 1;
+    pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+
     result = vkCreatePipelineLayout(logicalGPU_, &pipelineLayoutInfo, nullptr, &pipelineLayout_);
     if (result != VK_SUCCESS) {
         std::cerr << "Failed to create pipeline layout" << std::endl;
@@ -906,7 +920,7 @@ bool VulkanApp::createFramebuffers() {
 bool VulkanApp::createVertexBuffer() {
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = sizeof(Vertex) * vertices.size();
+    bufferInfo.size = 0;
     bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 
     const VkResult result = vkCreateBuffer(logicalGPU_, &bufferInfo, nullptr, &vertexBuffer_);
@@ -922,6 +936,7 @@ bool VulkanApp::createCommandPool() {
     VkCommandPoolCreateInfo commandPoolInfo{};
     commandPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     commandPoolInfo.queueFamilyIndex = graphicsFamily_;
+    commandPoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 
     const VkResult result = vkCreateCommandPool(logicalGPU_, &commandPoolInfo, nullptr, &commandPool_);
     if (result != VK_SUCCESS) {
@@ -947,46 +962,66 @@ bool VulkanApp::createCommandBuffers() {
         return false;
     }
 
-    return recordCommandBuffers();
+    return true;
 }
 
-bool VulkanApp::recordCommandBuffers() {
-    for (size_t i = 0; i < commandBuffers_.size(); ++i) {
-        VkCommandBufferBeginInfo beginInfo{};
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+bool VulkanApp::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex) {
+    clampPreviewState();
 
-        VkResult result = vkBeginCommandBuffer(commandBuffers_[i], &beginInfo);
-        if (result != VK_SUCCESS) {
-            std::cerr << "Failed to begin command buffer recording" << std::endl;
-            return false;
+    float scaleX = previewZoom_;
+    float scaleY = previewZoom_;
+    if (textureWidth_ > 0 && textureHeight_ > 0 && swapExtent_.width > 0 && swapExtent_.height > 0) {
+        const float imageAspect = static_cast<float>(textureWidth_) / static_cast<float>(textureHeight_);
+        const float viewportAspect = static_cast<float>(swapExtent_.width) / static_cast<float>(swapExtent_.height);
+        if (imageAspect > viewportAspect) {
+            scaleY *= viewportAspect / imageAspect;
+        } else {
+            scaleX *= imageAspect / viewportAspect;
         }
+    }
 
-        VkRenderPassBeginInfo renderPassBeginInfo{};
-        renderPassBeginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        renderPassBeginInfo.renderPass = renderPass_;
-        renderPassBeginInfo.framebuffer = framebuffers_[i];
-        renderPassBeginInfo.renderArea.offset = {0, 0};
-        renderPassBeginInfo.renderArea.extent = swapExtent_;
+    struct PreviewPushConstants {
+        float scaleX;
+        float scaleY;
+        float panX;
+        float panY;
+    } pushConstants{scaleX, scaleY, previewPanX_, previewPanY_};
 
-        VkClearValue clearValue{};
-        clearValue.color.float32[0] = 0.08f;
-        clearValue.color.float32[1] = 0.12f;
-        clearValue.color.float32[2] = 0.22f;
-        clearValue.color.float32[3] = 1.0f;
-        renderPassBeginInfo.clearValueCount = 1;
-        renderPassBeginInfo.pClearValues = &clearValue;
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 
-        vkCmdBeginRenderPass(commandBuffers_[i], &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(commandBuffers_[i], VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline_);
-        vkCmdBindDescriptorSets(commandBuffers_[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
-        vkCmdDraw(commandBuffers_[i], 3, 1, 0, 0);
-        vkCmdEndRenderPass(commandBuffers_[i]);
+    VkResult result = vkBeginCommandBuffer(commandBuffer, &beginInfo);
+    if (result != VK_SUCCESS) {
+        std::cerr << "Failed to begin command buffer recording" << std::endl;
+        return false;
+    }
 
-        result = vkEndCommandBuffer(commandBuffers_[i]);
-        if (result != VK_SUCCESS) {
-            std::cerr << "Failed to end command buffer recording" << std::endl;
-            return false;
-        }
+    VkRenderPassBeginInfo renderPassBeginInfo{};
+    renderPassBeginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    renderPassBeginInfo.renderPass = renderPass_;
+    renderPassBeginInfo.framebuffer = framebuffers_[imageIndex];
+    renderPassBeginInfo.renderArea.offset = {0, 0};
+    renderPassBeginInfo.renderArea.extent = swapExtent_;
+
+    VkClearValue clearValue{};
+    clearValue.color.float32[0] = 0.08f;
+    clearValue.color.float32[1] = 0.12f;
+    clearValue.color.float32[2] = 0.22f;
+    clearValue.color.float32[3] = 1.0f;
+    renderPassBeginInfo.clearValueCount = 1;
+    renderPassBeginInfo.pClearValues = &clearValue;
+
+    vkCmdBeginRenderPass(commandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline_);
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
+    vkCmdPushConstants(commandBuffer, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushConstants), &pushConstants);
+    vkCmdDraw(commandBuffer, 6, 1, 0, 0);
+    vkCmdEndRenderPass(commandBuffer);
+
+    result = vkEndCommandBuffer(commandBuffer);
+    if (result != VK_SUCCESS) {
+        std::cerr << "Failed to end command buffer recording" << std::endl;
+        return false;
     }
 
     return true;
@@ -1042,15 +1077,31 @@ bool VulkanApp::mainLoop() {
 
 bool VulkanApp::drawFrame() {
     vkWaitForFences(logicalGPU_, 1, &inFlightFence_, VK_TRUE, UINT64_MAX);
+
+    if (framebufferResized_) {
+        framebufferResized_ = false;
+        return recreateSwapchain();
+    }
+
     vkResetFences(logicalGPU_, 1, &inFlightFence_);
 
     uint32_t imageIndex = 0;
     VkResult result = vkAcquireNextImageKHR(logicalGPU_, swapchain_, UINT64_MAX, imageAvailableSemaphore_, VK_NULL_HANDLE, &imageIndex);
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-        return true;
+        return recreateSwapchain();
     }
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         std::cerr << "Failed to acquire next swapchain image" << std::endl;
+        return false;
+    }
+
+    result = vkResetCommandBuffer(commandBuffers_[imageIndex], 0);
+    if (result != VK_SUCCESS) {
+        std::cerr << "Failed to reset command buffer" << std::endl;
+        return false;
+    }
+
+    if (!recordCommandBuffer(commandBuffers_[imageIndex], imageIndex)) {
         return false;
     }
 
@@ -1080,8 +1131,9 @@ bool VulkanApp::drawFrame() {
     presentInfo.pImageIndices = &imageIndex;
 
     result = vkQueuePresentKHR(presentQueue_, &presentInfo);
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
-        return true;
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || framebufferResized_) {
+        framebufferResized_ = false;
+        return recreateSwapchain();
     }
     if (result != VK_SUCCESS) {
         std::cerr << "Failed to present swapchain image" << std::endl;
@@ -1089,6 +1141,104 @@ bool VulkanApp::drawFrame() {
     }
 
     return true;
+}
+
+bool VulkanApp::recreateSwapchain() {
+    int framebufferWidth = 0;
+    int framebufferHeight = 0;
+    glfwGetFramebufferSize(window_, &framebufferWidth, &framebufferHeight);
+    while (framebufferWidth == 0 || framebufferHeight == 0) {
+        glfwWaitEvents();
+        glfwGetFramebufferSize(window_, &framebufferWidth, &framebufferHeight);
+    }
+
+    vkDeviceWaitIdle(logicalGPU_);
+    cleanupSwapchainResources();
+
+    if (!createSwapchain()
+        || !createImageViews()
+        || !createRenderPass()
+        || !createGraphicsPipeline()
+        || !createFramebuffers()
+        || !createCommandBuffers()) {
+        return false;
+    }
+
+    clampPreviewState();
+    return true;
+}
+
+void VulkanApp::cleanupSwapchainResources() {
+    if (logicalGPU_ == VK_NULL_HANDLE) {
+        return;
+    }
+
+    if (!commandBuffers_.empty() && commandPool_ != VK_NULL_HANDLE) {
+        vkFreeCommandBuffers(logicalGPU_, commandPool_, static_cast<uint32_t>(commandBuffers_.size()), commandBuffers_.data());
+    }
+    commandBuffers_.clear();
+
+    for (VkFramebuffer framebuffer : framebuffers_) {
+        vkDestroyFramebuffer(logicalGPU_, framebuffer, nullptr);
+    }
+    framebuffers_.clear();
+
+    if (graphicsPipeline_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(logicalGPU_, graphicsPipeline_, nullptr);
+        graphicsPipeline_ = VK_NULL_HANDLE;
+    }
+
+    if (pipelineLayout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(logicalGPU_, pipelineLayout_, nullptr);
+        pipelineLayout_ = VK_NULL_HANDLE;
+    }
+
+    if (renderPass_ != VK_NULL_HANDLE) {
+        vkDestroyRenderPass(logicalGPU_, renderPass_, nullptr);
+        renderPass_ = VK_NULL_HANDLE;
+    }
+
+    for (VkImageView imageView : imageViews_) {
+        vkDestroyImageView(logicalGPU_, imageView, nullptr);
+    }
+    imageViews_.clear();
+
+    if (swapchain_ != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(logicalGPU_, swapchain_, nullptr);
+        swapchain_ = VK_NULL_HANDLE;
+    }
+}
+
+void VulkanApp::resetPreviewState() {
+    previewZoom_ = 1.0f;
+    previewPanX_ = 0.0f;
+    previewPanY_ = 0.0f;
+    clampPreviewState();
+}
+
+void VulkanApp::clampPreviewState() {
+    previewZoom_ = std::clamp(previewZoom_, MIN_PREVIEW_ZOOM, MAX_PREVIEW_ZOOM);
+
+    if (textureWidth_ == 0 || textureHeight_ == 0 || swapExtent_.width == 0 || swapExtent_.height == 0) {
+        previewPanX_ = 0.0f;
+        previewPanY_ = 0.0f;
+        return;
+    }
+
+    float scaleX = previewZoom_;
+    float scaleY = previewZoom_;
+    const float imageAspect = static_cast<float>(textureWidth_) / static_cast<float>(textureHeight_);
+    const float viewportAspect = static_cast<float>(swapExtent_.width) / static_cast<float>(swapExtent_.height);
+    if (imageAspect > viewportAspect) {
+        scaleY *= viewportAspect / imageAspect;
+    } else {
+        scaleX *= imageAspect / viewportAspect;
+    }
+
+    const float maxPanX = std::max(0.0f, scaleX - 1.0f);
+    const float maxPanY = std::max(0.0f, scaleY - 1.0f);
+    previewPanX_ = std::clamp(previewPanX_, -maxPanX, maxPanX);
+    previewPanY_ = std::clamp(previewPanY_, -maxPanY, maxPanY);
 }
 
 void VulkanApp::cleanup() {
@@ -1141,46 +1291,17 @@ void VulkanApp::cleanup() {
         textureImageMemory_ = VK_NULL_HANDLE;
     }
 
-    for (VkFramebuffer framebuffer : framebuffers_) {
-        vkDestroyFramebuffer(logicalGPU_, framebuffer, nullptr);
-    }
-    framebuffers_.clear();
-
-    if (graphicsPipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(logicalGPU_, graphicsPipeline_, nullptr);
-        graphicsPipeline_ = VK_NULL_HANDLE;
-    }
-
-    if (pipelineLayout_ != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(logicalGPU_, pipelineLayout_, nullptr);
-        pipelineLayout_ = VK_NULL_HANDLE;
-    }
-
-    if (renderPass_ != VK_NULL_HANDLE) {
-        vkDestroyRenderPass(logicalGPU_, renderPass_, nullptr);
-        renderPass_ = VK_NULL_HANDLE;
-    }
+    cleanupSwapchainResources();
 
     if (descriptorSetLayout_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(logicalGPU_, descriptorSetLayout_, nullptr);
         descriptorSetLayout_ = VK_NULL_HANDLE;
     }
 
-    for (VkImageView imageView : imageViews_) {
-        vkDestroyImageView(logicalGPU_, imageView, nullptr);
-    }
-    imageViews_.clear();
-
-    if (swapchain_ != VK_NULL_HANDLE) {
-        vkDestroySwapchainKHR(logicalGPU_, swapchain_, nullptr);
-        swapchain_ = VK_NULL_HANDLE;
-    }
-
     if (commandPool_ != VK_NULL_HANDLE) {
         vkDestroyCommandPool(logicalGPU_, commandPool_, nullptr);
         commandPool_ = VK_NULL_HANDLE;
     }
-    commandBuffers_.clear();
 
     if (logicalGPU_ != VK_NULL_HANDLE) {
         vkDestroyDevice(logicalGPU_, nullptr);
@@ -1214,4 +1335,75 @@ void VulkanApp::handleWindowClose(GLFWwindow* window) {
         app->closeRequested_ = true;
     }
     std::cout << "GLFW close event received" << std::endl;
+}
+
+void VulkanApp::handleFramebufferResize(GLFWwindow* window, int width, int height) {
+    auto* app = static_cast<VulkanApp*>(glfwGetWindowUserPointer(window));
+    if (app != nullptr && width > 0 && height > 0) {
+        app->framebufferResized_ = true;
+    }
+}
+
+void VulkanApp::handleScroll(GLFWwindow* window, double xOffset, double yOffset) {
+    auto* app = static_cast<VulkanApp*>(glfwGetWindowUserPointer(window));
+    if (app == nullptr || yOffset == 0.0) {
+        return;
+    }
+
+    if (yOffset > 0.0) {
+        app->previewZoom_ *= PREVIEW_ZOOM_STEP;
+    } else {
+        app->previewZoom_ /= PREVIEW_ZOOM_STEP;
+    }
+
+    app->clampPreviewState();
+    (void)xOffset;
+}
+
+void VulkanApp::handleMouseButton(GLFWwindow* window, int button, int action, int mods) {
+    auto* app = static_cast<VulkanApp*>(glfwGetWindowUserPointer(window));
+    if (app == nullptr || button != GLFW_MOUSE_BUTTON_LEFT) {
+        return;
+    }
+
+    if (action == GLFW_PRESS) {
+        app->isPanning_ = true;
+        glfwGetCursorPos(window, &app->lastCursorX_, &app->lastCursorY_);
+    } else if (action == GLFW_RELEASE) {
+        app->isPanning_ = false;
+    }
+
+    (void)mods;
+}
+
+void VulkanApp::handleCursorPosition(GLFWwindow* window, double xPos, double yPos) {
+    auto* app = static_cast<VulkanApp*>(glfwGetWindowUserPointer(window));
+    if (app == nullptr) {
+        return;
+    }
+
+    if (app->isPanning_ && app->swapExtent_.width > 0 && app->swapExtent_.height > 0) {
+        const double deltaX = xPos - app->lastCursorX_;
+        const double deltaY = yPos - app->lastCursorY_;
+        app->previewPanX_ += static_cast<float>((deltaX * 2.0) / static_cast<double>(app->swapExtent_.width));
+        app->previewPanY_ -= static_cast<float>((deltaY * 2.0) / static_cast<double>(app->swapExtent_.height));
+        app->clampPreviewState();
+    }
+
+    app->lastCursorX_ = xPos;
+    app->lastCursorY_ = yPos;
+}
+
+void VulkanApp::handleKey(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    auto* app = static_cast<VulkanApp*>(glfwGetWindowUserPointer(window));
+    if (app == nullptr || action != GLFW_PRESS) {
+        return;
+    }
+
+    if (key == GLFW_KEY_F || key == GLFW_KEY_SPACE) {
+        app->resetPreviewState();
+    }
+
+    (void)scancode;
+    (void)mods;
 }
